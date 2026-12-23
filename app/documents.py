@@ -11,7 +11,7 @@ from pypdf import PdfReader
 
 from .config import CHUNK_OVERLAP, CHUNK_SIZE, UPLOAD_DIR
 from .db import connection_scope, get_connection
-from .embeddings import get_embedder, serialize_vector
+from .embeddings import embedder_name, get_embedder, serialize_vector
 
 
 SUPPORTED_SUFFIXES = {".txt", ".md", ".pdf", ".docx"}
@@ -152,8 +152,8 @@ def ingest_document(user_id: int, filename: str, stored_path: Path) -> int:
         for index, row in enumerate(chunk_rows):
             connection.execute(
                 """
-                INSERT INTO chunks(document_id, chunk_index, content, page_label, embedding)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO chunks(document_id, chunk_index, content, page_label, embedding, embedding_model)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     document_id,
@@ -161,6 +161,7 @@ def ingest_document(user_id: int, filename: str, stored_path: Path) -> int:
                     row["content"],
                     row["page_label"],
                     serialize_vector(embeddings[index]),
+                    embedder_name(embedder),
                 ),
             )
     return document_id
@@ -246,8 +247,8 @@ def reindex_user_documents(user_id: int) -> int:
             for index, item in enumerate(chunk_rows):
                 connection.execute(
                     """
-                    INSERT INTO chunks(document_id, chunk_index, content, page_label, embedding)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO chunks(document_id, chunk_index, content, page_label, embedding, embedding_model)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         row["id"],
@@ -255,8 +256,33 @@ def reindex_user_documents(user_id: int) -> int:
                         item["content"],
                         item["page_label"],
                         serialize_vector(embeddings[index]),
+                        embedder_name(embedder),
                     ),
                 )
             reindexed += 1
 
     return reindexed
+
+
+def refresh_embeddings(user_id: int) -> int:
+    """Re-embed chunks stored with a different model, so vectors are comparable."""
+    embedder = get_embedder()
+    name = embedder_name(embedder)
+    with connection_scope() as connection:
+        rows = connection.execute(
+            """
+            SELECT chunks.id, chunks.content
+            FROM chunks
+            JOIN documents ON documents.id = chunks.document_id
+            WHERE documents.user_id = ? AND chunks.embedding_model != ?
+            """,
+            (user_id, name),
+        ).fetchall()
+        if not rows:
+            return 0
+        vectors = embedder.encode(row["content"] for row in rows)
+        connection.executemany(
+            "UPDATE chunks SET embedding = ?, embedding_model = ? WHERE id = ?",
+            [(serialize_vector(vector), name, row["id"]) for vector, row in zip(vectors, rows)],
+        )
+    return len(rows)

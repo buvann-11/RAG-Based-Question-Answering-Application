@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from .config import MAX_CITATIONS
 from .llm import generate_grounded_answer
-from .retrieval import RetrievedChunk, informative_tokens, retrieve_chunks
+from .retrieval import RetrievedChunk, informative_tokens, is_policy_collection, policy_rows, retrieve_chunks
 
 
 SENTENCE_PATTERN = re.compile(r"(?<=[.!?])\s+|\s+(?=•)")
@@ -132,7 +132,7 @@ def _extract_roman_items(text: str) -> list[str]:
     return items
 
 
-def _extractive_grounded_answer(question: str, citations: list[dict]) -> str | None:
+def _extractive_grounded_answer(question: str, citations: list[dict], policy_documents: bool) -> str | None:
     lowered = question.lower()
     if "pre-hospitalization" in lowered or "pre hospitalization" in lowered:
         for citation in citations:
@@ -158,7 +158,7 @@ def _extractive_grounded_answer(question: str, citations: list[dict]) -> str | N
                 answer = _normalize_sentence(match.group(1))
                 return f"{answer} [{citation['index']}]"
 
-    if "exclusion" in lowered or "excluded" in lowered:
+    if policy_documents and ("exclusion" in lowered or "excluded" in lowered):
         for citation in citations:
             excerpt = citation["excerpt"]
             if any(term in excerpt.lower() for term in ["exclusion", "excluded", "not covered", "shall be excluded"]):
@@ -169,7 +169,7 @@ def _extractive_grounded_answer(question: str, citations: list[dict]) -> str | N
                     "For a more precise answer, ask about a specific exclusion item."
                 )
 
-    if any(phrase in lowered for phrase in ["expenses", "covered", "benefits", "what is covered"]):
+    if policy_documents and any(phrase in lowered for phrase in ["expenses", "covered", "benefits"]):
         collected_items: list[tuple[int, str]] = []
         for citation in citations:
             items = _extract_roman_items(citation["excerpt"])
@@ -222,7 +222,6 @@ def _best_sentence_for_chunk(question: str, chunk: RetrievedChunk) -> str:
 def _build_citations(question: str, retrievals: list[RetrievedChunk]) -> list[dict]:
     citations: list[dict] = []
     used_chunk_ids: set[int] = set()
-    citation_limit = MAX_CITATIONS if _is_stack_question(question) else 2
 
     for chunk in retrievals:
         if chunk.chunk_id in used_chunk_ids:
@@ -242,7 +241,7 @@ def _build_citations(question: str, retrievals: list[RetrievedChunk]) -> list[di
                 "semantic_score": round(chunk.semantic_score, 3),
             }
         )
-        if len(citations) >= citation_limit:
+        if len(citations) >= MAX_CITATIONS:
             break
     return citations
 
@@ -268,7 +267,9 @@ def answer_question(user_id: int, question: str) -> AnswerResult:
             answer_engine="Retrieval only",
         )
 
-    extractive_answer = _extractive_grounded_answer(question, citations)
+    extractive_answer = _extractive_grounded_answer(
+        question, citations, is_policy_collection(policy_rows([chunk.content for chunk in retrievals]))
+    )
     if extractive_answer is not None:
         return AnswerResult(
             answer=extractive_answer,

@@ -7,7 +7,7 @@ from typing import Iterable, List
 
 import numpy as np
 
-from .config import EMBEDDING_MODEL_NAME
+from .config import EMBEDDING_MODEL_NAME, QUERY_PREFIX
 
 try:
     from sentence_transformers import SentenceTransformer
@@ -32,6 +32,14 @@ class Embedder:
     @property
     def uses_fallback(self) -> bool:
         return self._model is None
+
+    @property
+    def model_name(self) -> str:
+        return "fallback" if self._model is None else EMBEDDING_MODEL_NAME
+
+    @property
+    def query_prefix(self) -> str:
+        return "" if self._model is None else QUERY_PREFIX
 
     def encode(self, texts: Iterable[str]) -> np.ndarray:
         values = list(texts)
@@ -59,6 +67,14 @@ class Embedder:
 @lru_cache(maxsize=1)
 def get_embedder() -> Embedder:
     return Embedder()
+
+
+def embedder_name(embedder) -> str:
+    return getattr(embedder, "model_name", "unknown")
+
+
+def encode_query(embedder, query: str) -> np.ndarray:
+    return embedder.encode([getattr(embedder, "query_prefix", "") + query])[0]
 
 
 def serialize_vector(vector: np.ndarray) -> str:

@@ -62,7 +62,7 @@ def _call_ollama(model_name: str, prompt: str) -> str:
                 "temperature": 0.1,
                 "top_p": 0.9,
                 "num_predict": 180,
-                "num_ctx": 2048,
+                "num_ctx": 4096,
             },
         }
     ).encode("utf-8")

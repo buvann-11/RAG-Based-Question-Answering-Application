@@ -7,6 +7,7 @@ venv/
 
 # Runtime data (accounts, sessions, uploaded documents)
 data/*.sqlite3
+data/eval_cache/
 data/uploads/*
 !data/uploads/1/
 

@@ -9,7 +9,8 @@ A local-first, offline-capable **Retrieval-Augmented Generation** app for asking
 - Offline document ingestion for `.txt`, `.md`, `.pdf` and `.docx`
 - User accounts with salted password hashing and per-user document collections
 - Persistent SQLite storage for users, documents, chunks and sessions
-- Hybrid retrieval that combines lexical and semantic scores
+- Hybrid retrieval: keyword (BM25) and semantic scores, then a reranker that re-reads the best 30 passages
+- Extra ranking rules for insurance policies, used only when the uploaded documents are insurance policies
 - Citation-based answers built from retrieved chunks
 - Optional local LLM answers through [Ollama](https://ollama.com) (`phi3:mini` or `llama3.2:1b`), falling back to extractive answers when no model is available
 - Minimal web UI for upload, search and answer review
@@ -65,17 +66,25 @@ app/
 ├── documents.py    # Parsing and chunking of txt/md/pdf/docx
 ├── embeddings.py   # sentence-transformers embeddings (with offline fallback)
 ├── retrieval.py    # Hybrid BM25 + semantic ranking
+├── rerank.py       # Optional reranker (skipped when the model is not available)
 ├── qa.py           # Grounded answer assembly with citations
 ├── llm.py          # Optional Ollama generation
 ├── templates/      # Web UI
 └── static/
 data/               # SQLite DB and uploaded files (created at runtime)
-tests/              # End-to-end tests with FastAPI TestClient
+eval/               # BioASQ evaluation (search, yes/no, names)
+tests/              # End-to-end and unit tests
 ```
 
 ## Notes
 
 - The app is designed for offline use once the dependencies and the embedding model are available locally.
-- `sentence-transformers` tries to load `all-MiniLM-L6-v2`. For a fully offline setup, download that model on the target machine beforehand, or point the code to a locally cached copy.
+- The app loads two models from the local cache and never downloads them itself. Fetch them once while online (about 250 MB):
+
+  ```bash
+  python -c "from sentence_transformers import SentenceTransformer, CrossEncoder; SentenceTransformer('BAAI/bge-small-en-v1.5'); CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')"
+  ```
+
+- Documents indexed with an older embedding model are re-embedded automatically at the next question.
 - If the embedding model cannot be loaded, the app falls back to a deterministic local embedding approximation. Retrieval still works, with lower semantic quality.
 - The database (`data/offline_qa.sqlite3`) is created automatically on first run. It is git-ignored so that accounts and session tokens are never committed.

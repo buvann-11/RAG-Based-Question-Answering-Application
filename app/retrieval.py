@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import math
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
-from typing import Iterable, List
+from typing import Iterable
 
 import numpy as np
 
-from .db import get_connection
-from .embeddings import deserialize_vector, get_embedder
+from . import db
+from .config import RERANK_CANDIDATES, RERANK_WEIGHT, SEMANTIC_WEIGHT
+from .documents import refresh_embeddings
+from .embeddings import deserialize_vector, encode_query, get_embedder
+from .rerank import get_reranker
 
 
 TOKEN_PATTERN = re.compile(r"\b\w+\b")
@@ -19,11 +22,9 @@ STOPWORDS = {
     "which", "who", "why", "with", "tell", "me", "about", "does", "do", "used",
     "under", "policy", "document", "uploaded",
 }
-STACK_HINTS = {
-    "stack", "tech", "technology", "tools", "method", "methods", "framework",
-    "frameworks", "frontend", "backend", "database", "vector", "embedding",
-    "model", "deployment", "libraries", "library", "authentication",
-}
+APP_QUESTION_PATTERN = re.compile(r"\bhow\b.*\b(app|application|system|project|tool)\b.*\bwork")
+POLICY_DOCUMENT_PATTERN = re.compile(r"\b(sum insured|hospitalization claim|the insured|policy schedule)\b", re.IGNORECASE)
+MIN_POLICY_SHARE = 0.05
 POLICY_INTENTS = {
     "definition": {
         "triggers": ["definition", "define", "defined", "meaning", "means", "construed"],
@@ -102,12 +103,27 @@ def _matched_intents(query: str) -> list[str]:
     lowered = query.lower()
     matched: list[str] = []
     for intent_name, intent in POLICY_INTENTS.items():
-        if any(trigger in lowered for trigger in intent["triggers"]):
+        if any(re.search(rf"\b{re.escape(trigger)}s?\b", lowered) for trigger in intent["triggers"]):
             matched.append(intent_name)
     return matched
 
 
-def expand_query(query: str) -> str:
+def policy_rows(contents: list[str], document_ids: Iterable[int] | None = None) -> np.ndarray:
+    """Marks the chunks that come from insurance documents."""
+    hits = np.array([bool(POLICY_DOCUMENT_PATTERN.search(content)) for content in contents], dtype=bool)
+    if document_ids is None:
+        return np.full(len(contents), bool(hits.any()))
+    ids = np.asarray(list(document_ids))
+    return np.isin(ids, ids[hits])
+
+
+def is_policy_collection(rows: np.ndarray) -> bool:
+    """Insurance rules only switch on when insurance text is a real part of the
+    collection, not when one paper out of thousands mentions an insurer."""
+    return bool(rows.size) and rows.mean() >= MIN_POLICY_SHARE
+
+
+def expand_query(query: str, policy_documents: bool = True) -> str:
     lowered = query.lower()
     hints: list[str] = []
     if "tech stack" in lowered or ("tech" in lowered and "stack" in lowered):
@@ -117,9 +133,9 @@ def expand_query(query: str) -> str:
                 "streamlit langchain chromadb pypdfloader firebase gemini",
             ]
         )
-    if "how" in lowered and "work" in lowered:
+    if APP_QUESTION_PATTERN.search(lowered):
         hints.append("pipeline retrieval embeddings chunks citations answer generation")
-    for intent_name in _matched_intents(query):
+    for intent_name in _matched_intents(query) if policy_documents else []:
         hints.append(POLICY_INTENTS[intent_name]["query_hints"])
     return f"{query} {' '.join(hints)}".strip()
 
@@ -137,60 +153,78 @@ class RetrievedChunk:
 
 
 class BM25Index:
-    def __init__(self, documents: Iterable[str]) -> None:
-        tokenized_docs = [tokenize(document) for document in documents]
-        self.documents = tokenized_docs
-        self.doc_count = len(tokenized_docs)
-        self.avgdl = (
-            sum(len(document) for document in tokenized_docs) / self.doc_count
-            if self.doc_count
-            else 0.0
-        )
-        self.doc_freq = defaultdict(int)
-        for document in tokenized_docs:
-            for token in set(document):
-                self.doc_freq[token] += 1
+    K1 = 1.2
+    B = 0.75
 
-    def score(self, query: str) -> list[float]:
-        query_tokens = tokenize(query)
-        scores = []
-        for document in self.documents:
-            frequencies = Counter(document)
-            score = 0.0
-            length = len(document) or 1
-            for token in query_tokens:
-                if token not in frequencies:
-                    continue
-                idf = math.log(
-                    1 + (self.doc_count - self.doc_freq[token] + 0.5)
-                    / (self.doc_freq[token] + 0.5)
-                )
-                tf = frequencies[token]
-                numerator = tf * 2.2
-                denominator = tf + 1.2 * (1 - 0.75 + 0.75 * length / max(self.avgdl, 1))
-                score += idf * (numerator / denominator)
-            scores.append(score)
+    def __init__(self, documents: Iterable[str]) -> None:
+        lengths = []
+        postings: dict[str, tuple[list[int], list[int]]] = {}
+        for row, document in enumerate(documents):
+            tokens = tokenize(document)
+            lengths.append(len(tokens))
+            for token, count in Counter(tokens).items():
+                rows, counts = postings.setdefault(token, ([], []))
+                rows.append(row)
+                counts.append(count)
+        self.doc_count = len(lengths)
+        length_array = np.maximum(np.asarray(lengths, dtype=float), 1)
+        average = max(sum(lengths) / self.doc_count, 1) if self.doc_count else 1
+        self._length_penalty = self.K1 * (1 - self.B + self.B * length_array / average)
+        self._postings = {
+            token: (np.asarray(rows, dtype=np.int32), np.asarray(counts, dtype=np.float32))
+            for token, (rows, counts) in postings.items()
+        }
+
+    def score(self, tokens: Iterable[str]) -> np.ndarray:
+        scores = np.zeros(self.doc_count)
+        for token in tokens:
+            if token not in self._postings:
+                continue
+            rows, counts = self._postings[token]
+            idf = math.log(1 + (self.doc_count - len(rows) + 0.5) / (len(rows) + 0.5))
+            scores[rows] += idf * counts * (self.K1 + 1) / (counts + self._length_penalty[rows])
         return scores
 
 
-def _normalize(values: List[float]) -> List[float]:
-    if not values:
-        return []
-    minimum = min(values)
-    maximum = max(values)
+def _normalize(values: np.ndarray) -> np.ndarray:
+    values = np.asarray(values, dtype=float)
+    if not values.size:
+        return values
+    minimum, maximum = values.min(), values.max()
     if math.isclose(minimum, maximum):
-        return [1.0 if maximum > 0 else 0.0 for _ in values]
-    return [(value - minimum) / (maximum - minimum) for value in values]
+        return np.full(values.shape, 1.0 if maximum > 0 else 0.0)
+    return (values - minimum) / (maximum - minimum)
 
 
-def _coverage_score(query: str, text: str) -> float:
-    query_tokens = set(informative_tokens(query))
-    text_tokens = set(informative_tokens(text))
-    if not query_tokens:
-        return 0.0
-    overlap = len(query_tokens & text_tokens) / len(query_tokens)
-    stack_overlap = len(STACK_HINTS & text_tokens) / max(len(STACK_HINTS), 1)
-    return overlap + (0.45 * stack_overlap)
+class ChunkIndex:
+    """Searches one collection of chunks. The app and the evaluation both use it."""
+
+    def __init__(self, contents: list[str], vectors: np.ndarray, document_ids: Iterable[int]) -> None:
+        self.contents = contents
+        self.vectors = vectors
+        self.bm25 = BM25Index(contents)
+        self.policy_rows = policy_rows(contents, document_ids)
+        self.policy_documents = is_policy_collection(self.policy_rows)
+
+    def first_stage(
+        self, query: str, query_vector: np.ndarray, semantic_weight: float = SEMANTIC_WEIGHT
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        semantic = self.vectors @ query_vector
+        lexical = self.bm25.score(informative_tokens(expand_query(query, self.policy_documents)))
+        combined = semantic_weight * _normalize(semantic) + (1 - semantic_weight) * _normalize(lexical)
+        if self.policy_documents:
+            sections, clauses = np.zeros(len(self.contents)), np.zeros(len(self.contents))
+            for row in np.flatnonzero(self.policy_rows):
+                sections[row] = _policy_section_score(query, self.contents[row])
+                clauses[row] = _direct_clause_bonus(query, self.contents[row])
+            combined = combined + 0.20 * _normalize(sections) + clauses
+        return combined, lexical, semantic
+
+    def rerank(self, query: str, order: np.ndarray, reranker, weight: float = RERANK_WEIGHT) -> np.ndarray:
+        """Mix the reranker's opinion with the first-stage position."""
+        relevance = _normalize(reranker.score(query, [self.contents[row] for row in order]))
+        position = 1 - np.arange(len(order)) / len(order)
+        return order[np.argsort(-(weight * relevance + (1 - weight) * position), kind="stable")]
 
 
 def _policy_section_score(query: str, text: str) -> float:
@@ -247,65 +281,70 @@ def _direct_clause_bonus(query: str, text: str) -> float:
     return bonus
 
 
-def retrieve_chunks(user_id: int, query: str, top_k: int = 5) -> list[RetrievedChunk]:
-    with get_connection() as connection:
-        rows = connection.execute(
+_INDEX_CACHE: dict[tuple, tuple[list, ChunkIndex]] = {}
+
+
+def _load_index(user_id: int) -> tuple[list, ChunkIndex] | None:
+    with db.get_connection() as connection:
+        count, newest = connection.execute(
             """
-            SELECT chunks.id, chunks.document_id, chunks.content, chunks.page_label,
-                   chunks.embedding, documents.filename
-            FROM chunks
-            JOIN documents ON documents.id = chunks.document_id
+            SELECT COUNT(*), MAX(chunks.id)
+            FROM chunks JOIN documents ON documents.id = chunks.document_id
             WHERE documents.user_id = ?
             """,
             (user_id,),
-        ).fetchall()
+        ).fetchone()
+        if not count:
+            return None
+        owner = (str(db.DB_PATH), user_id)
+        key = (*owner, count, newest)
+        if key not in _INDEX_CACHE:
+            rows = connection.execute(
+                """
+                SELECT chunks.id, chunks.document_id, chunks.content, chunks.page_label,
+                       chunks.embedding, documents.filename
+                FROM chunks
+                JOIN documents ON documents.id = chunks.document_id
+                WHERE documents.user_id = ?
+                ORDER BY chunks.id
+                """,
+                (user_id,),
+            ).fetchall()
+            for old_key in [item for item in _INDEX_CACHE if item[:2] == owner]:
+                del _INDEX_CACHE[old_key]
+            vectors = np.vstack([deserialize_vector(row["embedding"]) for row in rows])
+            _INDEX_CACHE[key] = (rows, ChunkIndex(
+                [row["content"] for row in rows], vectors, [row["document_id"] for row in rows]
+            ))
+        return _INDEX_CACHE[key]
 
-    if not rows:
+
+def retrieve_chunks(user_id: int, query: str, top_k: int = 5) -> list[RetrievedChunk]:
+    if refresh_embeddings(user_id):
+        for key in [item for item in _INDEX_CACHE if item[:2] == (str(db.DB_PATH), user_id)]:
+            del _INDEX_CACHE[key]
+    loaded = _load_index(user_id)
+    if loaded is None:
         return []
+    rows, index = loaded
 
-    contents = [row["content"] for row in rows]
-    bm25 = BM25Index(contents)
-    expanded_query = expand_query(query)
-    lexical_scores = bm25.score(expanded_query)
+    query_vector = encode_query(get_embedder(), query)
+    combined, lexical, semantic = index.first_stage(query, query_vector)
+    order = np.argsort(-combined, kind="stable")[: max(top_k, RERANK_CANDIDATES)]
+    reranker = get_reranker()
+    if reranker.available and len(order) > 1:
+        order = index.rerank(query, order, reranker)
 
-    embedder = get_embedder()
-    query_vector = embedder.encode([query])[0]
-    semantic_scores = []
-    coverage_scores = []
-    section_scores = []
-    direct_clause_bonuses = []
-    for row in rows:
-        vector = deserialize_vector(row["embedding"])
-        score = float(np.dot(query_vector, vector))
-        semantic_scores.append(score)
-        coverage_scores.append(_coverage_score(query, row["content"]))
-        section_scores.append(_policy_section_score(query, row["content"]))
-        direct_clause_bonuses.append(_direct_clause_bonus(query, row["content"]))
-
-    lexical_norm = _normalize(lexical_scores)
-    semantic_norm = _normalize(semantic_scores)
-    coverage_norm = _normalize(coverage_scores)
-    section_norm = _normalize(section_scores)
-
-    results = []
-    for index, row in enumerate(rows):
-        combined = (
-            0.34 * semantic_norm[index]
-            + 0.28 * lexical_norm[index]
-            + 0.18 * coverage_norm[index]
-            + 0.20 * section_norm[index]
-            + direct_clause_bonuses[index]
+    return [
+        RetrievedChunk(
+            chunk_id=rows[i]["id"],
+            document_id=rows[i]["document_id"],
+            filename=rows[i]["filename"],
+            page_label=rows[i]["page_label"] or "?",
+            content=rows[i]["content"],
+            lexical_score=float(lexical[i]),
+            semantic_score=float(semantic[i]),
+            combined_score=float(combined[i]),
         )
-        results.append(
-            RetrievedChunk(
-                chunk_id=row["id"],
-                document_id=row["document_id"],
-                filename=row["filename"],
-                page_label=row["page_label"] or "?",
-                content=row["content"],
-                lexical_score=lexical_scores[index],
-                semantic_score=semantic_scores[index],
-                combined_score=combined,
-            )
-        )
-    return sorted(results, key=lambda item: item.combined_score, reverse=True)[:top_k]
+        for i in order[:top_k]
+    ]

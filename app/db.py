@@ -58,6 +58,7 @@ def init_db() -> None:
                 content TEXT NOT NULL,
                 page_label TEXT,
                 embedding TEXT,
+                embedding_model TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
@@ -65,3 +66,6 @@ def init_db() -> None:
             ON chunks(document_id, chunk_index);
             """
         )
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(chunks)")}
+        if "embedding_model" not in columns:
+            connection.execute("ALTER TABLE chunks ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''")
