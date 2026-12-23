@@ -1,7 +1,7 @@
 """Scores factoid and list questions (names) with the official BioASQ measures.
 
-Run: python -m eval.names questions.json --model model.gguf --out results.json
-questions.json holds [{"id", "type", "question", "answer", "passages": {condition: [text]}}]
+Run: python -m eval.names OUT_FOLDER --cache CACHE --ranked search_results.json --model model.gguf --out results.json
+OUT_FOLDER is made by eval.official, search_results.json by eval.search.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 from llama_cpp import Llama
 
+from .data import load_chunks, load_questions
 from .metrics import list_f1, reciprocal_rank
 
 CONTEXT_SIZE = 4096
@@ -45,13 +46,26 @@ def parse_names(text: str) -> list[str]:
     return names
 
 
+def load_names(folder: Path, cache: Path, ranked: Path) -> list[dict]:
+    """Adds the passages the app's search found to each factoid and list question."""
+    questions = json.loads((folder / "names.json").read_text())
+    texts = load_chunks(folder, cache)[0].text.tolist()
+    found = json.loads(ranked.read_text())["passages"]["both + reranker (the app)"]
+    by_id = dict(zip(load_questions(folder, "test").id, found))
+    for item in questions:
+        item["passages"]["app search"] = [texts[row] for row in by_id[item["id"]]]
+    return questions
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("questions", type=Path)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--ranked", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    questions = json.loads(args.questions.read_text())
+    questions = load_names(args.folder, args.cache, args.ranked)
     model = Llama(str(args.model), n_ctx=CONTEXT_SIZE, n_batch=1024, verbose=False, seed=42)
 
     results: dict[str, dict] = {}

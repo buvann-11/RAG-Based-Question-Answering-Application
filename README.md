@@ -56,6 +56,10 @@ pip install pytest httpx
 python -m pytest tests
 ```
 
+## Evaluation
+
+Tested on BioASQ biomedical questions. On the official 2025 questions, a small local model answered 73 of 82 yes/no questions correctly with this app's search and 64 without it. All scores, baselines and limits are in [`eval/RESULTS.md`](eval/RESULTS.md).
+
 ## Project structure
 
 ```
