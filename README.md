@@ -2,8 +2,6 @@
 
 A local-first, offline-capable **Retrieval-Augmented Generation** app for asking questions about your own documents, such as long insurance policies. It combines lexical BM25-style ranking with semantic embeddings and stores documents and chunks in SQLite. It only returns answers that are grounded in retrieved passages, with citations.
 
-📄 Project report: [`Implementation_of_RAG_Based_Question-Answering_Application.pdf`](data/uploads/1/Implementation_of_RAG_Based_Question-Answering_Application.pdf)
-
 ## Features
 
 - Offline document ingestion for `.txt`, `.md`, `.pdf` and `.docx`
