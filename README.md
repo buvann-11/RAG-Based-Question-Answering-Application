@@ -78,6 +78,10 @@ eval/               # BioASQ evaluation (search, yes/no, names)
 tests/              # End-to-end and unit tests
 ```
 
+## Related work
+
+K. Suryavanshi, N. Thikekar, R. Pawar and S. Ashtekar, "Implementation of RAG based Question-Answering Application", ICDSBS 2025, [doi:10.1109/ICDSBS63635.2025.11031968](https://doi.org/10.1109/ICDSBS63635.2025.11031968). This paper was used as a test document during development.
+
 ## Notes
 
 - The app is designed for offline use once the dependencies and the embedding model are available locally.
