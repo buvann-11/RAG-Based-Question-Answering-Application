@@ -6,62 +6,27 @@ from __future__ import annotations
 
 import argparse
 import json
-import time
 from pathlib import Path
 
 import numpy as np
-from llama_cpp import Llama
-from llama_cpp.llama_chat_format import Jinja2ChatFormatter
 
 from app.config import MAX_CITATIONS
 
 from .data import load_chunks, load_questions
 from .metrics import macro_f1
+from .model import LocalModel
 
-CONTEXT_SIZE = 4096
 PASSAGE_LIMIT = 1200
 
 
 def build_prompt(question: str, passages: list[str]) -> str:
     if not passages:
-        return (
-            "Answer the biomedical question with one word, yes or no.\n\n"
-            f"Question: {question}\nAnswer (yes or no):"
-        )
+        return f"Question: {question}\n\nAnswer the biomedical question with one word, yes or no."
     excerpts = "\n\n".join(f"[{i}] {text[:PASSAGE_LIMIT]}" for i, text in enumerate(passages, start=1))
     return (
-        "Answer the biomedical question with one word, yes or no, using the excerpts.\n\n"
-        f"Excerpts:\n{excerpts}\n\nQuestion: {question}\nAnswer (yes or no):"
+        f"Excerpts:\n{excerpts}\n\nQuestion: {question}\n\n"
+        "Answer the biomedical question with one word, yes or no."
     )
-
-
-class YesNoModel:
-    """Compares how likely the model finds 'yes' and 'no' as its next word."""
-
-    def __init__(self, path: Path) -> None:
-        self.llama = Llama(str(path), n_ctx=CONTEXT_SIZE, n_batch=1024, verbose=False)
-        special = {
-            name: self.llama.detokenize([token], special=True).decode("utf-8")
-            for name, token in (("bos_token", self.llama.token_bos()), ("eos_token", self.llama.token_eos()))
-        }
-        self.format = Jinja2ChatFormatter(self.llama.metadata["tokenizer.chat_template"], **special)
-        self.word_tokens = {
-            word: [
-                tokens[0]
-                for text in (word, word.capitalize(), " " + word, " " + word.capitalize())
-                if len(tokens := self.llama.tokenize(text.encode(), add_bos=False)) == 1
-            ]
-            for word in ("yes", "no")
-        }
-
-    def ask(self, question: str, passages: list[str]) -> str:
-        prompt = self.format(messages=[{"role": "user", "content": build_prompt(question, passages)}]).prompt
-        tokens = self.llama.tokenize(prompt.encode("utf-8"), add_bos=False, special=True)
-        self.llama.reset()
-        self.llama.eval(tokens)
-        logits = np.ctypeslib.as_array(self.llama._ctx.get_logits_ith(-1), shape=(self.llama.n_vocab(),))
-        best = {word: logits[ids].max() for word, ids in self.word_tokens.items()}
-        return "no" if best["no"] > best["yes"] else "yes"
 
 
 def summarise(predicted: list[str], actual: list[str]) -> dict[str, float]:
@@ -86,7 +51,7 @@ def main() -> None:
     texts = load_chunks(args.folder, args.cache)[0].text.tolist()
     found = json.loads(args.ranked.read_text())["passages"]["both + reranker (the app)"]
     extra = json.loads(args.extra.read_text()) if args.extra else {}
-    model = YesNoModel(args.model)
+    model = LocalModel(args.model, args.out.with_suffix(".saved.jsonl"))
 
     subset = questions[questions.yes_no.notna()]
     if "type" in subset:
@@ -102,9 +67,8 @@ def main() -> None:
 
     results = {"always yes": {"predicted": ["yes"] * len(actual), **summarise(["yes"] * len(actual), actual)}}
     for name, passages in conditions.items():
-        started = time.time()
-        predicted = [model.ask(q, p) for q, p in zip(subset.question, passages)]
-        results[name] = {"predicted": predicted, "seconds each": (time.time() - started) / len(actual)}
+        predicted = [model.yes_or_no(build_prompt(q, p)) for q, p in zip(subset.question, passages)]
+        results[name] = {"predicted": predicted}
         results[name].update(summarise(predicted, actual))
         print(name, {key: round(value, 3) for key, value in results[name].items() if key != "predicted"}, flush=True)
         args.out.write_text(json.dumps({"ids": subset.id.astype(str).tolist(), "actual": actual, "results": results}))

@@ -10,7 +10,7 @@ A local-first, offline-capable **Retrieval-Augmented Generation** app for asking
 - Hybrid retrieval: keyword (BM25) and semantic scores, then a reranker that re-reads the best 30 passages
 - Extra ranking rules for insurance policies, used only when the uploaded documents are insurance policies
 - Citation-based answers built from retrieved chunks
-- Optional local LLM answers through [Ollama](https://ollama.com) (`phi3:mini` or `llama3.2:1b`), falling back to extractive answers when no model is available
+- Optional local LLM answers through [Ollama](https://ollama.com) (`qwen3.5:4b`, `phi3:mini` or `llama3.2:1b`), falling back to extractive answers when no model is available
 - Minimal web UI for upload, search and answer review
 
 ## Getting started
@@ -42,7 +42,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8010
 Install Ollama and pull one of the supported models:
 
 ```bash
-ollama pull phi3:mini      # or: ollama pull llama3.2:1b
+ollama pull qwen3.5:4b     # about 4 GB; smaller: phi3:mini or llama3.2:1b
 ```
 
 When Ollama is running on `127.0.0.1:11434`, answers are written by the local model and grounded in the retrieved citations. Without it, the app still works and returns extractive, cited answers.
@@ -56,7 +56,7 @@ python -m pytest tests
 
 ## Evaluation
 
-Tested on BioASQ biomedical questions. On the official 2025 questions, a small local model answered 73 of 82 yes/no questions correctly with this app's search and 64 without it. All scores, baselines and limits are in [`eval/RESULTS.md`](eval/RESULTS.md).
+Tested on BioASQ biomedical questions. On the official 2025 questions, a small local model (Qwen3.5-4B) answered 78 of 82 yes/no questions correctly with this app's search and 64 without it. All scores, baselines and limits are in [`eval/RESULTS.md`](eval/RESULTS.md).
 
 ## Project structure
 

@@ -8,7 +8,8 @@ from urllib import error, request
 
 
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
-MODEL_CANDIDATES = ["phi3:mini", "llama3.2:1b"]
+# Tried in order; the first one installed in Ollama answers.
+MODEL_CANDIDATES = ["qwen3.5:4b", "phi3:mini", "llama3.2:1b"]
 UNAVAILABLE_MODELS: set[str] = set()
 
 
@@ -57,6 +58,7 @@ def _call_ollama(model_name: str, prompt: str) -> str:
             "model": model_name,
             "prompt": prompt,
             "stream": False,
+            "think": False,
             "keep_alive": "10m",
             "options": {
                 "temperature": 0.1,
