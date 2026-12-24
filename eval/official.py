@@ -11,6 +11,7 @@ import argparse
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
@@ -22,18 +23,31 @@ QUESTIONS_URL = "https://huggingface.co/datasets/JJBauer/bioasq-14b/resolve/main
 PUBMED_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 BATCH = 200
 PAUSE_SECONDS = 1.5
+ATTEMPTS = 6
 
 
 def paper_id(url: str) -> int:
     return int(re.search(r"(\d+)/?$", url)[1])
 
 
+def post(url: str, fields: dict[str, str]) -> bytes:
+    """PubMed sometimes answers "too many requests", so wait and try again."""
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(url, urllib.parse.urlencode(fields).encode(), timeout=60) as reply:
+                return reply.read()
+        except urllib.error.HTTPError as error:
+            if error.code != 429 or attempt == ATTEMPTS:
+                raise
+            time.sleep(PAUSE_SECONDS * 2**attempt)
+    raise RuntimeError("unreachable")
+
+
 def fetch_abstracts(ids: list[int]) -> dict[int, str]:
     papers: dict[int, str] = {}
     for start in range(0, len(ids), BATCH):
         fields = {"db": "pubmed", "id": ",".join(map(str, ids[start : start + BATCH])), "retmode": "xml"}
-        with urllib.request.urlopen(PUBMED_URL, urllib.parse.urlencode(fields).encode(), timeout=60) as reply:
-            tree = ElementTree.fromstring(reply.read())
+        tree = ElementTree.fromstring(post(PUBMED_URL, fields))
         for article in tree.findall(".//PubmedArticle"):
             parts = article.findall(".//ArticleTitle") + article.findall(".//Abstract/AbstractText")
             papers[int(article.find(".//PMID").text)] = " ".join("".join(part.itertext()).strip() for part in parts)
