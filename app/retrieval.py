@@ -22,7 +22,6 @@ STOPWORDS = {
     "which", "who", "why", "with", "tell", "me", "about", "does", "do", "used",
     "under", "policy", "document", "uploaded",
 }
-APP_QUESTION_PATTERN = re.compile(r"\bhow\b.*\b(app|application|system|project|tool)\b.*\bwork")
 POLICY_DOCUMENT_PATTERN = re.compile(r"\b(sum insured|hospitalization claim|the insured|policy schedule)\b", re.IGNORECASE)
 MIN_POLICY_SHARE = 0.05
 POLICY_INTENTS = {
@@ -124,17 +123,7 @@ def is_policy_collection(rows: np.ndarray) -> bool:
 
 
 def expand_query(query: str, policy_documents: bool = True) -> str:
-    lowered = query.lower()
     hints: list[str] = []
-    if "tech stack" in lowered or ("tech" in lowered and "stack" in lowered):
-        hints.extend(
-            [
-                "frontend backend framework tools methods libraries database vector store embedding model deployment",
-                "streamlit langchain chromadb pypdfloader firebase gemini",
-            ]
-        )
-    if APP_QUESTION_PATTERN.search(lowered):
-        hints.append("pipeline retrieval embeddings chunks citations answer generation")
     for intent_name in _matched_intents(query) if policy_documents else []:
         hints.append(POLICY_INTENTS[intent_name]["query_hints"])
     return f"{query} {' '.join(hints)}".strip()
